@@ -6,7 +6,11 @@ import {
   GroupState,
   MemberMetadata,
 } from '../external/kafka.interface.js';
-import { loadPackageCached, isUndefined } from '@nestjs/common/internal';
+import {
+  loadPackageCached,
+  isString,
+  isUndefined,
+} from '@nestjs/common/internal';
 
 let kafkaPackage: any = {};
 
@@ -42,7 +46,6 @@ export class KafkaReplyPartitionAssigner {
     const assignment = {};
     const previousAssignment = {};
 
-    const membersCount = group.members.length;
     const decodedMembers = group.members.map(member =>
       this.decodeMember(member),
     );
@@ -70,14 +73,30 @@ export class KafkaReplyPartitionAssigner {
       }));
     });
 
+    // "group.topics" are the topics of the leader. The other members can
+    // subscribe to different ones, e.g., while a new version is being deployed.
+    const memberTopics = new Map(
+      group.members.map(member => [
+        member.memberId,
+        this.decodeTopics(member) ?? group.topics,
+      ]),
+    );
+    const otherTopics = new Set([...memberTopics.values()].flat());
+    group.topics.forEach(topic => otherTopics.delete(topic));
+    if (otherTopics.size > 0) {
+      topicsPartitions.push(
+        ...(await this.fetchTopicsPartitions([...otherTopics])),
+      );
+    }
+
     // create the new assignment by populating the members with the first partition of the topics
     sortedMemberIds.forEach(assignee => {
       if (!assignment[assignee]) {
-        assignment[assignee] = {};
+        assignment[assignee] = Object.create(null);
       }
 
       // add topics to each member
-      group.topics.forEach(topic => {
+      memberTopics.get(assignee)!.forEach(topic => {
         if (!assignment[assignee][topic]) {
           assignment[assignee][topic] = [];
         }
@@ -114,7 +133,7 @@ export class KafkaReplyPartitionAssigner {
 
     // check for member topics that have a partition length of 0
     sortedMemberIds.forEach(assignee => {
-      group.topics.forEach(topic => {
+      memberTopics.get(assignee)!.forEach(topic => {
         // only continue if there are no partitions for assignee's topic
         if (assignment[assignee][topic].length === 0) {
           // find the first partition for this topic
@@ -139,8 +158,12 @@ export class KafkaReplyPartitionAssigner {
     });
 
     // then balance out the rest of the topic partitions across the members
+    // that subscribe to the topic
     const insertAssignmentsByTopic = (topicPartition, i) => {
-      const assignee = sortedMemberIds[i % membersCount];
+      const assignees = sortedMemberIds.filter(
+        memberId => assignment[memberId][topicPartition.topic],
+      );
+      const assignee = assignees[i % assignees.length];
 
       assignment[assignee][topicPartition.topic].push(
         topicPartition.partitionId,
@@ -201,6 +224,33 @@ export class KafkaReplyPartitionAssigner {
         memberMetadata.userData,
       ),
     };
+  }
+
+  private decodeTopics(member: GroupMember): string[] | undefined {
+    try {
+      return kafkaPackage.AssignerProtocol.MemberMetadata.decode(
+        member.memberMetadata,
+      ).topics.filter(isString);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * The cluster only holds the metadata of the topics of the leader. If the
+   * leader cannot get that of the others, e.g., because it is not authorized to,
+   * the partitions of these topics are not assigned.
+   */
+  private async fetchTopicsPartitions(topics: string[]) {
+    try {
+      const broker = await this.config.cluster.findControllerBroker();
+      const { topicMetadata } = await broker.metadata(topics);
+      return topicMetadata.flatMap(({ topic, partitionMetadata }) =>
+        partitionMetadata.map(({ partitionId }) => ({ topic, partitionId })),
+      );
+    } catch {
+      return [];
+    }
   }
 
   /**
