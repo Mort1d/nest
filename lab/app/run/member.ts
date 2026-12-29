@@ -10,7 +10,7 @@ const client: any = new ClientKafka({
   client: { ...options.client, logLevel: 0 },
 });
 patterns.forEach((pattern: string) => client.subscribeToResponseOf(pattern));
-const stats = { joins: 0, leader: false, metadataRequests: 0, unsubscribedTopics: 0, crashes: 0 };
+const stats = { joins: 0, leader: false, metadataRequests: 0, coordinatorRequests: 0, unsubscribedTopics: 0, crashes: 0 };
 
 const commands: Record<string, (...args: any[]) => Promise<unknown>> = {
   async connect() {
@@ -22,6 +22,7 @@ const commands: Record<string, (...args: any[]) => Promise<unknown>> = {
     });
     consumer.on(consumer.events.REQUEST, ({ payload }: any) => {
       if (payload.apiName === 'Metadata') stats.metadataRequests++;
+      if (payload.apiName === 'GroupCoordinator') stats.coordinatorRequests++;
     });
     consumer.on(consumer.events.RECEIVED_UNSUBSCRIBED_TOPICS, () => stats.unsubscribedTopics++);
     consumer.on(consumer.events.CRASH, () => stats.crashes++);

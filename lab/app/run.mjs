@@ -85,32 +85,38 @@ const scenarios = {
     say(`new pattern on the new instance: ${short(await second.ask(orders, 100))}`);
     say(`old pattern on the new instance: ${short(await second.ask(users, 100))}, on the old one: ${short(await first.ask(users, 100))}`);
     const state = await first.state();
-    say(`the old instance: leader ${state.leader}, reads ${short(Object.keys(state.assignments))}, unsubscribed topics received ${state.unsubscribedTopics}, crashes ${state.crashes}, metadata requests ${state.metadataRequests}, rebalances ${state.joins}`);
+    say(`the old instance: leader ${state.leader}, reads ${short(Object.keys(state.assignments))}, unsubscribed topics received ${state.unsubscribedTopics}, crashes ${state.crashes}, requests for metadata ${state.metadataRequests} and for the coordinator ${state.coordinatorRequests}, rebalances ${state.joins}`);
     await first.close();
     await sleep(5000);
     say(`new pattern once the old instance is gone: ${short(await second.ask(orders, 100))}`);
   },
-  // Three old instances are replaced one by one, the oldest last
+  // Three old instances are replaced one by one. The first one leads the group, and it stops last, or
+  // first with ORDER="leader first". The broker then picks any of the others as the next leader.
   async rolling() {
-    const old = [];
-    for (let i = 0; i < 3; i++) { old.push(member(oldDir, [users])); await old[i].connect(); }
-    const now = [];
+    const order = process.env.ORDER ?? 'leader last';
+    const old = [], now = [];
     const sum = (total, part) => { for (const key in part) total[key] = (total[key] ?? 0) + part[key]; return total; };
-    const added = {}, kept = {};
+    const added = {}, kept = {}, leaders = [];
+    for (let i = 0; i < 3; i++) { old.push(member(oldDir, [users])); await old[i].connect(); }
+    const ask = async () => {
+      for (const instance of now) sum(added, await instance.ask(orders, 50));
+      const states = await Promise.all([...old, ...now].map(instance => instance.state()));
+      leaders.push(states.findIndex(state => state.leader) < old.length ? 'old' : 'new');
+    };
     for (let i = 0; i < 3; i++) {
       now.push(member(newDir, [users, orders]));
       await now[i].connect();
       await sleep(1000);
-      for (const instance of now) sum(added, await instance.ask(orders, 50));
+      await ask();
       for (const instance of [...old, ...now]) sum(kept, await instance.ask(users, 50));
-      await old.pop().close();
+      await (order === 'leader first' ? old.shift() : old.pop()).close();
       await sleep(4500);
-      if (old.length) for (const instance of now) sum(added, await instance.ask(orders, 50));
+      if (old.length) await ask();
     }
-    say(`while old instances are running: new pattern ${short(added)}, old pattern ${short(kept)}`);
+    say(`${order}, while old instances are running: new pattern ${short(added)}, old pattern ${short(kept)}; leader after each step: ${leaders.join(' ')}`);
     const after = {};
     for (const instance of now) sum(after, await instance.ask(orders, 50));
-    say(`after the deployment: new pattern ${short(after)}`);
+    say(`${order}, after the deployment: new pattern ${short(after)}`);
   },
   // The first client only emits events, so it has no reply topics
   async events() {
@@ -127,7 +133,7 @@ const scenarios = {
     await sleep(1000);
     const states = await Promise.all(members.map(m => m.state()));
     const results = await Promise.all(members.flatMap(m => [m.ask(users, 50), m.ask(orders, 50)]));
-    say(`requests ${short(results)}; metadata requests of the leader ${states[0].metadataRequests}, rebalances ${states[0].joins}; assignments ${short(states.map(s => s.assignments))}`);
+    say(`requests ${short(results)}; requests of the leader for metadata ${states[0].metadataRequests} and for the coordinator ${states[0].coordinatorRequests}, rebalances ${states[0].joins}; assignments ${short(states.map(s => s.assignments))}`);
   },
   // The leader may not describe the reply topic that only the other one uses
   async denied() {

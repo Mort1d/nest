@@ -44,7 +44,8 @@ jobs:
         run: |
           run() { LABEL="kafka $KAFKA | $1 | " KAFKA_BROKER=localhost:${PORT:-9092} timeout 150 node lab/app/run.mjs lab/$2 lab/$3 $4 2>&1 | grep -v '^ *at ' | tee -a results.txt; }
           for v in master branch; do run $v $v $v deploy & run $v $v $v events & wait; done
-          for v in master branch; do run $v $v $v rolling & run $v $v $v oddTopics & wait; run $v $v $v unreadable; done
+          for v in master branch; do ORDER="leader last" run $v $v $v rolling & run $v $v $v oddTopics & wait; run $v $v $v unreadable; done
+          for i in 1 2 3; do for v in master branch; do ORDER="leader first" run $v $v $v rolling & done; wait; done
           run master master master same & run branch branch branch same & wait
           run 'leader 12.7.6, member this branch' release branch deploy & run 'leader this branch, member 12.7.6' branch release deploy & wait
           export SASL=1; for v in master branch; do PORT=9192 run $v $v $v denied & done; wait; unset SASL
