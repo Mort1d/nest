@@ -449,7 +449,13 @@ describe('kafka reply partition assigner', () => {
       fetchMetadata = vi.fn(async (topics: string[]) => ({
         topicMetadata: topics.map(topic => ({ topic, partitionMetadata })),
       }));
-      cluster.findControllerBroker = async () => ({ metadata: fetchMetadata });
+      cluster.findGroupCoordinator = vi.fn(async () => ({
+        metadata: fetchMetadata,
+      }));
+      assigner = new KafkaReplyPartitionAssigner(client, {
+        cluster,
+        groupId: 'group',
+      });
     });
 
     it('assigns a topic that the leader does not subscribe to', async () => {
@@ -464,6 +470,9 @@ describe('kafka reply partition assigner', () => {
       ).resolves.toEqual({
         leader: { 'topic-A': [0] },
         member: { 'topic-A': [1], 'topic-B': [0, 1] },
+      });
+      expect(cluster.findGroupCoordinator).toHaveBeenCalledExactlyOnceWith({
+        groupId: 'group',
       });
       expect(fetchMetadata).toHaveBeenCalledExactlyOnceWith(['topic-B']);
     });

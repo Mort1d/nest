@@ -22,6 +22,7 @@ export class KafkaReplyPartitionAssigner {
     private readonly clientKafka: ClientKafka,
     private readonly config: {
       cluster: Cluster;
+      groupId?: string;
     },
   ) {
     // ClientKafka loads kafkajs (createClient()) before it creates the assigner
@@ -242,9 +243,13 @@ export class KafkaReplyPartitionAssigner {
    * the partitions of these topics are not assigned.
    */
   private async fetchTopicsPartitions(topics: string[]) {
+    const { cluster, groupId } = this.config;
     try {
-      const broker = await this.config.cluster.findControllerBroker();
-      const { topicMetadata } = await broker.metadata(topics);
+      // the leader has just joined the group through this broker, so it is up
+      const coordinator = await cluster.findGroupCoordinator({
+        groupId: groupId!,
+      });
+      const { topicMetadata } = await coordinator.metadata(topics);
       return topicMetadata.flatMap(({ topic, partitionMetadata }) =>
         partitionMetadata.map(({ partitionId }) => ({ topic, partitionId })),
       );
