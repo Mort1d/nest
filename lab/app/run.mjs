@@ -56,6 +56,25 @@ await sleep(1000);
 const server = start(newDir, 'server.ts', { patterns: [users, orders], options: { client: as('admin'), consumer: { groupId: `${id}-s` } } });
 await server.ready;
 
+async function joinedBy(metadata) {
+  const first = member(newDir, [users]);
+  await first.connect();
+  const raw = kafka.consumer({
+    groupId: `${id}-client`,
+    partitionAssigners: [() => ({ name: 'NestReplyPartitionAssigner', version: 1, protocol: () => ({ name: 'NestReplyPartitionAssigner', metadata }), assign: async () => [] })],
+  });
+  await raw.connect();
+  await raw.subscribe({ topics: [`${users}.reply`] });
+  await raw.run({ eachMessage: async () => {} });
+  const second = member(newDir, [users, orders]);
+  await second.connect();
+  const state = await first.state();
+  say(`with it in the group: old pattern ${short(await first.ask(users, 50))} and ${short(await second.ask(users, 50))}, new pattern ${short(await second.ask(orders, 50))}; the first instance: leader ${state.leader}, crashes ${state.crashes}`);
+  await raw.disconnect();
+  await sleep(5000);
+  say(`once it is gone: new pattern ${short(await second.ask(orders, 50))}`);
+}
+
 const scenarios = {
   // One old instance keeps running, a new one with a new pattern joins
   async deploy() {
@@ -124,50 +143,37 @@ const scenarios = {
     await sleep(5000);
     say(`once the first instance is gone: new pattern ${short(await second.ask(orders, 50))}`);
   },
-  // The reply topic that only the second instance uses is deleted, then another instance joins
-  async deleted() {
-    const first = member(oldDir, [users]);
-    await first.connect();
-    const second = member(newDir, [users, orders]);
-    await second.connect();
-    say(`before: new pattern ${short(await second.ask(orders, 50))}`);
+  // A reply topic is deleted while it is in use, then a third instance joins. With ORDER="user first" the
+  // instance that uses the topic leads the group, so that it also works on master.
+  async deletedTopic() {
+    const userLeads = process.env.ORDER === 'user first';
+    const text = userLeads ? 'the user of the topic leads' : 'another instance leads';
+    const user = member(newDir, [users, orders]);
+    const other = member(oldDir, [users]);
+    for (const instance of userLeads ? [user, other] : [other, user]) await instance.connect();
+    const probe = member(oldDir, [users], { consumer: { groupId: `${id}-probe` } });
+    await probe.connect();
+    say(`${text}, before: ${short(await user.ask(orders, 20))}`);
     await admin.deleteTopics({ topics: [`${orders}.reply`] });
-    await sleep(4000);
+    const deletedAt = Date.now();
+    const seconds = () => Math.round((Date.now() - deletedAt) / 1000);
+    let joined = 'not yet';
     const third = member(newDir, [users]);
-    await third.connect();
-    await sleep(6000);
-    const state = await first.state();
-    const topics = await admin.listTopics();
-    say(`after: old pattern ${short(await first.ask(users, 50))} and ${short(await third.ask(users, 50))}; the first instance: leader ${state.leader}, crashes ${state.crashes}; the topic exists again: ${topics.includes(`${orders}.reply`)}`);
+    setTimeout(() => third.connect().then(() => (joined = `after ${seconds()} s`), err => (joined = err.message)), 4000);
+    for (const wait of [2, 20, 45]) {
+      await sleep(Math.max(0, deletedAt + wait * 1000 - Date.now()));
+      const [a, b, state, own] = await Promise.all([other.ask(users, 5), probe.ask(users, 5), user.state(), other.state()]);
+      say(`${text}, ${String(wait).padStart(2)} s: the other instance ${short(a)}, another group ${short(b)}, joins ${own.joins}/${state.joins}, crashes ${own.crashes}/${state.crashes}, third instance joined ${joined}`);
+    }
   },
   async single() {
     const only = member(newDir, [users, orders]);
     await only.connect();
     say(`requests ${short([await only.ask(users, 50), await only.ask(orders, 50)])}`);
   },
-  // A member of the group whose metadata cannot be read, and one that names odd topics
-  async malformed() {
-    const first = member(newDir, [users]);
-    await first.connect();
-    const raw = [];
-    for (const metadata of [Buffer.from('garbage'), AssignerProtocol.MemberMetadata.encode({ version: 1, topics: ['__proto__', 'constructor', 'not/a/topic', ''], userData: Buffer.from('null') })]) {
-      const consumer = kafka.consumer({
-        groupId: `${id}-client`,
-        partitionAssigners: [() => ({ name: 'NestReplyPartitionAssigner', version: 1, protocol: () => ({ name: 'NestReplyPartitionAssigner', metadata }), assign: async () => [] })],
-      });
-      await consumer.connect();
-      await consumer.subscribe({ topics: [`${users}.reply`] });
-      await consumer.run({ eachMessage: async () => {} });
-      raw.push(consumer);
-    }
-    const second = member(newDir, [users, orders]);
-    await second.connect();
-    const state = await first.state();
-    say(`with malformed members: old pattern ${short(await first.ask(users, 50))} and ${short(await second.ask(users, 50))}, new pattern ${short(await second.ask(orders, 50))}, leader ${state.leader}, crashes ${state.crashes}`);
-    await Promise.all(raw.map(consumer => consumer.disconnect()));
-    await sleep(5000);
-    say(`once they are gone: new pattern ${short(await second.ask(orders, 50))}`);
-  },
+  // A member that subscribes to topics the broker refuses, and one whose metadata cannot be read
+  oddTopics: () => joinedBy(AssignerProtocol.MemberMetadata.encode({ version: 1, topics: ['__proto__', 'constructor', 'not/a/topic', ''], userData: Buffer.from('null') })),
+  unreadable: () => joinedBy(Buffer.from('garbage')),
 };
 const before = (await admin.listTopics()).length;
 try {
