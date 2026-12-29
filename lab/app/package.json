@@ -1,0 +1,16 @@
+{
+  "name": "kafka-first-start",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@nestjs/common": "12.7.6",
+    "@nestjs/core": "12.7.6",
+    "@nestjs/microservices": "12.7.6",
+    "@swc-node/register": "1",
+    "@swc/core": "1",
+    "kafkajs": "2.2.4",
+    "reflect-metadata": "0.2.2",
+    "rxjs": "7",
+    "typescript": "5"
+  }
+}

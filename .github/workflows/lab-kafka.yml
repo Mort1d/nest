@@ -1,0 +1,61 @@
+name: lab kafka first start
+on:
+  push:
+    branches: ['lab/**']
+permissions:
+  contents: read
+jobs:
+  first-start:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        kafka: ['3.9.2', '4.0.2', '4.3.2', '4.4.0']
+    env:
+      KAFKA: ${{ matrix.kafka }}
+      KAFKAJS_NO_PARTITIONER_WARNING: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: docker pull -q apache/kafka:$KAFKA
+      - name: Install and build this branch
+        run: npm ci --legacy-peer-deps --ignore-scripts --no-audit --no-fund && npx tsc -b packages
+      - name: Install the app with the last release
+        run: cd lab/app && npm install --no-audit --no-fund
+      - name: Last release
+        run: cd lab/app && LABEL="12.7.6" bash first-start.sh
+      - name: This branch
+        run: |
+          for p in common core microservices; do rm -rf lab/app/node_modules/@nestjs/$p; cp -r packages/$p lab/app/node_modules/@nestjs/$p; done
+          cd lab/app && LABEL="this branch" bash first-start.sh
+      - name: Live spec, sources of master (has to fail)
+        run: |
+          git show HEAD~2:packages/microservices/server/server-kafka.ts > packages/microservices/server/server-kafka.ts
+          git show HEAD~2:packages/microservices/client/client-kafka.ts > packages/microservices/client/client-kafka.ts
+          git diff --stat
+          if KAFKA_BROKER=localhost:9092 npx vitest run --config vitest.config.integration.mts integration/microservices/e2e/kafka-missing-topics.spec.ts; then echo "PASSED ON MASTER"; exit 1; else echo "live spec on master: failed, as expected" | tee -a $GITHUB_STEP_SUMMARY; fi
+          git checkout -- packages
+      - name: Live specs, this branch
+        run: |
+          KAFKA_BROKER=localhost:9092 npx vitest run --config vitest.config.integration.mts integration/microservices/e2e/kafka-missing-topics.spec.ts integration/microservices/e2e/kafka-shutdown-stream.spec.ts
+          echo "live specs on this branch: passed" | tee -a $GITHUB_STEP_SUMMARY
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20.19
+      - run: npm install -g npm@^9 && npm install --legacy-peer-deps --ignore-scripts --no-audit --no-fund
+      - run: npx tsc -b packages
+      - run: npm run test:types
+      - run: npm run lint:ci
+      - run: npm run test
