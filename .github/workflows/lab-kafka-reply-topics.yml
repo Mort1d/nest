@@ -1,0 +1,72 @@
+name: lab kafka reply topics
+on:
+  push:
+    branches: ['lab/kafka-reply-topics']
+permissions:
+  contents: read
+jobs:
+  scenarios:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        kafka: ['3.9.2', '4.0.2', '4.4.0']
+    env:
+      KAFKA: ${{ matrix.kafka }}
+      KAFKAJS_NO_PARTITIONER_WARNING: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Start the brokers
+        run: |
+          docker pull -q apache/kafka:$KAFKA
+          docker run -d --name kafka -p 9092:9092 -v $PWD/lab/kafka/default:/mnt/shared/config apache/kafka:$KAFKA
+          docker run -d --name kafka-acl -p 9192:9192 -v $PWD/lab/kafka/acl:/mnt/shared/config apache/kafka:$KAFKA
+          docker run -d --name kafka-no-auto-create -p 9292:9292 -v $PWD/lab/kafka/no-auto-create:/mnt/shared/config apache/kafka:$KAFKA
+      - name: Build this branch and master
+        run: |
+          npm ci --legacy-peer-deps --ignore-scripts --no-audit --no-fund
+          (cd lab/app && npm install --no-audit --no-fund)
+          for dir in release branch master; do cp -r lab/app lab/$dir; done
+          copy() { npx tsc -b packages; for p in common core microservices; do rm -rf lab/$1/node_modules/@nestjs/$p; cp -r packages/$p lab/$1/node_modules/@nestjs/$p; done; }
+          copy branch
+          file=packages/microservices/helpers/kafka-reply-partition-assigner.ts
+          git show HEAD~2:$file > $file && git diff --stat && copy master && git checkout -- packages
+          grep -c fetchTopicsPartitions lab/{release,master,branch}/node_modules/@nestjs/microservices/helpers/kafka-reply-partition-assigner.js || true
+          for name in kafka kafka-acl kafka-no-auto-create; do for i in $(seq 1 60); do docker logs $name 2>&1 | grep -q "Kafka Server started" && break; sleep 1; done; docker logs $name 2>&1 | tail -1; done
+      - name: Scenarios
+        run: |
+          run() { LABEL="kafka $KAFKA | $1 | " KAFKA_BROKER=localhost:${PORT:-9092} timeout 150 node lab/app/run.mjs lab/$2 lab/$3 $4 2>&1 | grep -v '^ *at ' | tee -a results.txt; }
+          for v in master branch; do run $v $v $v deploy & run $v $v $v events & wait; done
+          for v in master branch; do run $v $v $v rolling & run $v $v $v malformed & wait; done
+          run master master master same & run branch branch branch same & wait
+          run 'leader 12.7.6, member this branch' release branch deploy & run 'leader this branch, member 12.7.6' branch release deploy & wait
+          export SASL=1; for v in master branch; do PORT=9192 run $v $v $v denied & done; wait; unset SASL
+          for v in master branch; do run "$v, topics are created automatically" $v $v deleted & PORT=9292 run "$v, topics are not created automatically" $v $v deleted & done; wait
+          { echo '```'; sort results.txt; echo '```'; } >> $GITHUB_STEP_SUMMARY
+      - name: Live specs, sources of master (the new one has to fail)
+        run: |
+          file=packages/microservices/helpers/kafka-reply-partition-assigner.ts
+          git show HEAD~2:$file > $file
+          if KAFKA_BROKER=localhost:9092 npx vitest run --config vitest.config.integration.mts integration/microservices/e2e/kafka-reply-topics.spec.ts; then echo "PASSED ON MASTER"; exit 1; fi
+          git checkout -- packages
+      - name: Live specs, this branch
+        run: KAFKA_BROKER=localhost:9092 npx vitest run --config vitest.config.integration.mts integration/microservices/e2e/kafka-reply-topics.spec.ts integration/microservices/e2e/kafka-missing-topics.spec.ts integration/microservices/e2e/kafka-shutdown-stream.spec.ts
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20.19
+      - run: npm install -g npm@^9 && npm install --legacy-peer-deps --ignore-scripts --no-audit --no-fund
+      - run: npx tsc -b packages
+      - run: npm run test:types
+      - run: npm run lint:ci
+      - run: npm run test
